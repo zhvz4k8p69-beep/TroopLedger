@@ -100,11 +100,15 @@ for required in com.apple.security.app-sandbox \
                 com.apple.security.files.user-selected.read-write \
                 com.apple.security.network.client \
                 com.apple.developer.icloud-services \
+                com.apple.developer.aps-environment \
                 iCloud.com.bettnet.TroopLedger \
                 com.apple.security.temporary-exception.mach-lookup.global-name \
                 com.bettnet.TroopLedger-spks com.bettnet.TroopLedger-spki; do
   grep -q "$required" <<<"$ENTS" || { echo "Missing entitlement: $required" >&2; exit 1; }
 done
+# Without push, CloudKit changes reach another Mac only when the app launches or is reactivated.
+grep -A1 "com.apple.developer.aps-environment" <<<"$ENTS" | grep -q "production" \
+  || { echo "aps-environment is not production." >&2; exit 1; }
 grep -q "get-task-allow" <<<"$ENTS" && { echo "get-task-allow is set — this is a debug build." >&2; exit 1; }
 # Both slices: the troop's Macs are a mix of Apple silicon and Intel. lipo -archs
 # is the only form that behaves under Xcode 26.
