@@ -434,3 +434,50 @@ enum ReconciliationPlanImporter {
         }
     }
 }
+
+/// A reconciled period freezes what money moved, when, and between whom, but not the memo. Reconciliation writes
+/// open questions into the memo ("query council", "still not cashed") and then locks the period, so the answer
+/// always arrives after the only field meant to hold it is sealed. The memo is documentation, not history: it
+/// feeds no balance, tie-out, or lock, so it stays editable, and every edit is audited with the old and new text.
+@MainActor
+enum LockedTransactionMemoService {
+    static let summaryPrefix = "Amended memo on locked transaction"
+
+    /// Saves `newMemo` on `transaction` and records one audit entry. Returns false (and writes nothing) when the
+    /// memo is unchanged. Only `memo` and `modifiedAt` are touched.
+    @discardableResult
+    static func updateMemo(of transaction: LedgerTransaction, to newMemo: String, at now: Date = Date(), in context: ModelContext) throws -> Bool {
+        let memo = newMemo.trimmingCharacters(in: .whitespacesAndNewlines)
+        let before = transaction.memo
+        guard memo != before.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+        transaction.memo = memo
+        transaction.modifiedAt = now
+        AuditLogger.record(
+            .edit,
+            recordType: "Transaction",
+            recordID: transaction.id,
+            summary: "\(summaryPrefix) \(transaction.payee.isEmpty ? transaction.category : transaction.payee)",
+            details: AuditLogger.details([
+                ("Date", transaction.date.formatted(date: .numeric, time: .omitted)),
+                ("Amount", Money.currency(cents: transaction.signedAmountCents)),
+            ] + AuditLogger.changes(from: [("Memo", before)], to: [("Memo", memo)])),
+            at: now,
+            in: context
+        )
+        do {
+            try context.save()
+        } catch {
+            context.rollback()
+            throw error
+        }
+        return true
+    }
+
+    /// When the memo was last amended after locking, read from the audit log so the memo text itself stays clean.
+    static func lastAmendment(of transactionID: UUID, in entries: [AuditLogEntry]) -> Date? {
+        entries
+            .filter { $0.recordID == transactionID && $0.summary.hasPrefix(summaryPrefix) }
+            .map(\.timestamp)
+            .max()
+    }
+}

@@ -294,4 +294,65 @@ final class ReconciliationPlanTests: XCTestCase {
         XCTAssertTrue(f.deposit.isCleared)
         XCTAssertEqual(f.deposit.reconciliationID, record.id)
     }
+
+    // MARK: - Memo on a locked transaction
+
+    @MainActor
+    func testLockedTransactionMemoEditChangesOnlyTheMemoAndLeavesEveryTotalAlone() throws {
+        let fixture = try makeFixture()
+        let check = fixture.check
+        check.isCleared = true
+        check.memo = "Unidentified charge ref 5E2660B572 — query council"
+        let reconciliation = ReconciliationRecord(accountID: fixture.account.id, statementDate: try date(2026, 2, 28), statementEndingBalanceCents: 0, clearedBalanceCents: 0)
+        fixture.context.insert(reconciliation)
+        try fixture.context.save()
+        XCTAssertTrue(PeriodLocking.isLocked(accountID: check.accountID, date: check.date, reconciliations: fixture.reconciliations))
+
+        struct Protected: Equatable {
+            let accountID: UUID?, date: Date, direction: TransactionDirection, amount: Int64, payee: String, category: String
+            let checkNumber: String, isCleared: Bool, reconciledAt: Date?, reconciliationID: UUID?, isAdjustment: Bool, adjusts: UUID?
+            init(_ t: LedgerTransaction) {
+                accountID = t.accountID; date = t.date; direction = t.direction; amount = t.amountCents; payee = t.payee; category = t.category
+                checkNumber = t.checkNumber; isCleared = t.isCleared; reconciledAt = t.reconciledAt; reconciliationID = t.reconciliationID
+                isAdjustment = t.isAdjustment; adjusts = t.adjustsTransactionID
+            }
+        }
+        let protectedBefore = Protected(check)
+        let book = FinanceEngine.bookBalance(account: fixture.account, transactions: fixture.transactions)
+        let cleared = FinanceEngine.clearedBalance(account: fixture.account, transactions: fixture.transactions)
+        let tieOut = FinanceEngine.clearedBalance(account: fixture.account, transactions: fixture.transactions, through: reconciliation.statementDate)
+        let lockDate = PeriodLocking.latestLockDate(for: fixture.account.id, reconciliations: fixture.reconciliations)
+
+        let now = try date(2026, 9, 26)
+        let answer = "Camp Squanto summer camp deposit, 2026 season (ACH ref 5E2660B572)"
+        XCTAssertTrue(try LockedTransactionMemoService.updateMemo(of: check, to: "  \(answer)\n", at: now, in: fixture.context))
+
+        XCTAssertEqual(check.memo, answer)
+        XCTAssertEqual(check.modifiedAt, now)
+        XCTAssertEqual(Protected(check), protectedBefore)
+        XCTAssertEqual(FinanceEngine.bookBalance(account: fixture.account, transactions: fixture.transactions), book)
+        XCTAssertEqual(FinanceEngine.clearedBalance(account: fixture.account, transactions: fixture.transactions), cleared)
+        XCTAssertEqual(FinanceEngine.clearedBalance(account: fixture.account, transactions: fixture.transactions, through: reconciliation.statementDate), tieOut)
+        XCTAssertEqual(PeriodLocking.latestLockDate(for: fixture.account.id, reconciliations: fixture.reconciliations), lockDate)
+        XCTAssertTrue(PeriodLocking.isLocked(accountID: check.accountID, date: check.date, reconciliations: fixture.reconciliations))
+
+        let entries = try fixture.context.fetch(FetchDescriptor<AuditLogEntry>()).filter { $0.recordID == check.id }
+        XCTAssertEqual(entries.count, 1)
+        let entry = try XCTUnwrap(entries.first)
+        XCTAssertEqual(entry.action, .edit)
+        XCTAssertTrue(entry.details.contains("query council"), entry.details)
+        XCTAssertTrue(entry.details.contains(answer), entry.details)
+        XCTAssertEqual(LockedTransactionMemoService.lastAmendment(of: check.id, in: entries), now)
+    }
+
+    @MainActor
+    func testUnchangedLockedMemoWritesNothing() throws {
+        let fixture = try makeFixture()
+        fixture.check.memo = "Still not cashed"
+        try fixture.context.save()
+        XCTAssertFalse(try LockedTransactionMemoService.updateMemo(of: fixture.check, to: "Still not cashed  ", in: fixture.context))
+        XCTAssertTrue(try fixture.context.fetch(FetchDescriptor<AuditLogEntry>()).isEmpty)
+        XCTAssertNil(LockedTransactionMemoService.lastAmendment(of: fixture.check.id, in: []))
+    }
 }
+

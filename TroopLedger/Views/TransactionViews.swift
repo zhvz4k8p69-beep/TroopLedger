@@ -1084,11 +1084,18 @@ private struct LockedTransactionView: View {
     // Only the corrected transaction (if any) is needed; this sheet used to load the entire register for it.
     @Query private var correctedTransactions: [LedgerTransaction]
     @Query(sort: \ReconciliationRecord.statementDate, order: .reverse) private var reconciliations: [ReconciliationRecord]
+    @Query private var auditEntries: [AuditLogEntry]
+    @Environment(\.modelContext) private var modelContext
     let transaction: LedgerTransaction
     @State private var showingAdjustment = false
+    @State private var memo: String
+    @State private var memoError: String?
 
     init(transaction: LedgerTransaction) {
         self.transaction = transaction
+        _memo = State(initialValue: transaction.memo)
+        let transactionID: UUID? = transaction.id
+        _auditEntries = Query(filter: #Predicate<AuditLogEntry> { $0.recordID == transactionID })
         if let target = transaction.adjustsTransactionID {
             _correctedTransactions = Query(filter: #Predicate<LedgerTransaction> { $0.id == target })
         } else {
@@ -1102,13 +1109,27 @@ private struct LockedTransactionView: View {
 
     private var adjustedTransaction: LedgerTransaction? { correctedTransactions.first }
 
+    private var memoChanged: Bool {
+        memo.trimmingCharacters(in: .whitespacesAndNewlines) != transaction.memo.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func saveMemo() {
+        do {
+            try LockedTransactionMemoService.updateMemo(of: transaction, to: memo, in: modelContext)
+            memo = transaction.memo
+            memoError = nil
+        } catch {
+            memoError = "The memo could not be saved: \(error.localizedDescription)"
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
                 Section {
                     Label("Locked through \(lockDate?.formatted(date: .long, time: .omitted) ?? "a reconciled period")", systemImage: "lock.fill")
                         .foregroundStyle(.secondary)
-                    Text("This transaction is read-only because its period has been reconciled. Create a dated adjustment to correct it without changing history.")
+                    Text("This transaction is read-only because its period has been reconciled; only its memo can change. Create a dated adjustment to correct it without changing history.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -1132,8 +1153,29 @@ private struct LockedTransactionView: View {
                         LabeledContent("Explanation", value: transaction.adjustmentReason)
                     }
                 }
-                if !transaction.memo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Section("Memo") { Text(transaction.memo) }
+                // The lock protects history; the memo is documentation, so it stays editable (and audited).
+                Section {
+                    TextField("Notes or receipt reference", text: $memo, axis: .vertical)
+                        .lineLimit(2...8)
+                    if memoChanged {
+                        HStack {
+                            Button("Revert") { memo = transaction.memo }
+                            Spacer()
+                            Button("Save Memo", action: saveMemo)
+                                .buttonStyle(.borderedProminent)
+                        }
+                    }
+                    if let memoError {
+                        Text(memoError).font(.callout).foregroundStyle(.red)
+                    }
+                } header: {
+                    Text("Memo")
+                } footer: {
+                    if let amended = LockedTransactionMemoService.lastAmendment(of: transaction.id, in: auditEntries) {
+                        Text("Memo amended \(amended.formatted(date: .long, time: .omitted)). Memo changes are recorded in the audit log.")
+                    } else {
+                        Text("The memo stays editable after reconciliation. Changes are recorded in the audit log.")
+                    }
                 }
                 Section {
                     Button("Create Adjustment", systemImage: "arrow.uturn.left.circle") {
