@@ -6,7 +6,25 @@ struct TroopLedgerApp: App {
 #if os(macOS)
     @StateObject private var updates = SoftwareUpdateService.shared
 #endif
-    private let storage = ModelContainerFactory.openCloudContainer()
+    private let storage: Result<ModelContainer, Error>
+
+    init() {
+#if DEBUG
+        // `TROOPLEDGER_INIT_CLOUDKIT_SCHEMA=1`: define every record type in the Development schema, print the
+        // outcome, and quit before the real store is opened. See `ModelContainerFactory.initializeDevelopmentSchema`.
+        if ProcessInfo.processInfo.environment["TROOPLEDGER_INIT_CLOUDKIT_SCHEMA"] == "1" {
+            do {
+                try ModelContainerFactory.initializeDevelopmentSchema()
+                print("CloudKit Development schema initialized for \(ModelContainerFactory.cloudKitContainerID).")
+                exit(0)
+            } catch {
+                print("CloudKit schema initialization failed: \(error)")
+                exit(1)
+            }
+        }
+#endif
+        storage = ModelContainerFactory.openCloudContainer()
+    }
 
     var body: some Scene {
 #if os(macOS)
