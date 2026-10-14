@@ -441,6 +441,9 @@ final class AccountRecord {
     var isActive: Bool = true
     var notes: String = ""
     var createdAt: Date = Date()
+    /// Printed on deposit slips. Kept as text so leading zeros survive.
+    var accountNumber: String = ""
+    var routingNumber: String = ""
 
     init(name: String, institution: String = "", kind: AccountKind = .checking, openingBalanceCents: Int64 = 0) {
         self.name = name
@@ -453,6 +456,14 @@ final class AccountRecord {
         get { AccountKind(rawValue: kindRaw) ?? .other }
         set { kindRaw = newValue.rawValue }
     }
+
+    /// Cash boxes and Undeposited Funds have no bank numbers to put on a deposit slip.
+    var holdsBankNumbers: Bool { kind.holdsBankNumbers }
+    var hasBankNumbers: Bool { !accountNumber.isEmpty || !routingNumber.isEmpty }
+}
+
+extension AccountKind {
+    var holdsBankNumbers: Bool { self != .cash && self != .undepositedFunds }
 }
 
 @Model

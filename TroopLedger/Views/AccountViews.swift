@@ -50,6 +50,11 @@ struct AccountListView: View {
                                     Text([account.kind.rawValue, account.institution].filter { !$0.isEmpty }.joined(separator: " • "))
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
+                                    if account.holdsBankNumbers && account.hasBankNumbers {
+                                        Text(BankNumbers.summary(for: account))
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
                                 Spacer()
                                 MoneyText(cents: balances[account.id] ?? account.openingBalanceCents)
@@ -154,6 +159,8 @@ struct AccountFormView: View {
     @State private var openingBalance: String
     @State private var isActive: Bool
     @State private var notes: String
+    @State private var accountNumber: String
+    @State private var routingNumber: String
     @State private var errorMessage: String?
     @State private var isSaving = false
 
@@ -165,6 +172,8 @@ struct AccountFormView: View {
         _openingBalance = State(initialValue: Money.editableString(cents: account?.openingBalanceCents ?? 0))
         _isActive = State(initialValue: account?.isActive ?? true)
         _notes = State(initialValue: account?.notes ?? "")
+        _accountNumber = State(initialValue: account?.accountNumber ?? "")
+        _routingNumber = State(initialValue: account?.routingNumber ?? "")
     }
 
     var body: some View {
@@ -200,6 +209,25 @@ struct AccountFormView: View {
                             .foregroundStyle(.secondary)
                     }
                     Toggle("Active", isOn: $isActive)
+                }
+                if kind.holdsBankNumbers {
+                    Section {
+                        TextField("Routing number", text: $routingNumber)
+                            .font(.body.monospacedDigit())
+                            .numericKeyboard()
+                        if let issue = BankNumbers.routingNumberIssue(routingNumber) {
+                            Label(issue, systemImage: "exclamationmark.triangle.fill")
+                                .font(.footnote)
+                                .foregroundStyle(.orange)
+                        }
+                        TextField("Account number", text: $accountNumber)
+                            .font(.body.monospacedDigit())
+                            .numericKeyboard()
+                    } header: {
+                        Text("Deposit Slip Details")
+                    } footer: {
+                        Text("Shown on the Accounts list and when preparing a bank deposit, so the numbers are at hand when filling out a deposit slip.")
+                    }
                 }
                 Section("Notes") { TextField("Optional notes", text: $notes, axis: .vertical) }
             }
@@ -247,6 +275,9 @@ struct AccountFormView: View {
             ("Opening balance", Money.currency(cents: record.openingBalanceCents)),
             ("Active", record.isActive ? "Yes" : "No"),
             ("Notes", record.notes),
+            // The audit log is exported and printed, so it records only the last digits of the account number.
+            ("Routing number", record.routingNumber),
+            ("Account number", BankNumbers.masked(record.accountNumber)),
         ]
     }
 
@@ -267,6 +298,10 @@ struct AccountFormView: View {
             }
             record.isActive = isActive
             record.notes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+            if kind.holdsBankNumbers {
+                record.routingNumber = BankNumbers.normalized(routingNumber)
+                record.accountNumber = BankNumbers.normalized(accountNumber)
+            }
             let isNew = account == nil
             if isNew { modelContext.insert(record) }
             AuditLogger.record(
@@ -287,5 +322,89 @@ struct AccountFormView: View {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+}
+
+enum BankNumbers {
+    /// Drops spaces and other stray whitespace pasted from a bank statement.
+    static func normalized(_ value: String) -> String {
+        value.filter { !$0.isWhitespace }
+    }
+
+    /// "••••1234" — enough to tell accounts apart in the audit log without recording the full number.
+    static func masked(_ value: String) -> String {
+        guard value.count > 4 else { return value }
+        return "••••" + value.suffix(4)
+    }
+
+    static func summary(for account: AccountRecord) -> String {
+        [
+            account.routingNumber.isEmpty ? nil : "Routing \(account.routingNumber)",
+            account.accountNumber.isEmpty ? nil : "Acct \(account.accountNumber)",
+        ].compactMap { $0 }.joined(separator: " • ")
+    }
+
+    /// A soft warning only: US ABA routing numbers are nine digits with a 3-7-1 weighted checksum.
+    static func routingNumberIssue(_ value: String) -> String? {
+        let digits = normalized(value)
+        guard !digits.isEmpty else { return nil }
+        let values = digits.compactMap(\.wholeNumberValue)
+        guard values.count == 9, digits.count == 9 else { return "US routing numbers are nine digits." }
+        let weights = [3, 7, 1, 3, 7, 1, 3, 7, 1]
+        let sum = zip(values, weights).reduce(0) { $0 + $1.0 * $1.1 }
+        return sum % 10 == 0 ? nil : "This routing number fails the bank checksum. Double-check it against a check or statement."
+    }
+}
+
+/// Routing and account numbers for the deposit slip, each selectable and copyable.
+struct BankDepositNumbersRows: View {
+    let account: AccountRecord
+
+    var body: some View {
+        if account.holdsBankNumbers {
+            if account.hasBankNumbers {
+                if !account.routingNumber.isEmpty { row("Routing number", account.routingNumber) }
+                if !account.accountNumber.isEmpty { row("Account number", account.accountNumber) }
+            } else {
+                Text("No routing or account number recorded for \(account.name). Add them under Accounts.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func row(_ title: String, _ value: String) -> some View {
+        LabeledContent(title) {
+            HStack(spacing: 8) {
+                Text(value)
+                    .font(.body.monospacedDigit())
+                    .textSelection(.enabled)
+                Button("Copy \(title)", systemImage: "doc.on.doc") { Clipboard.copy(value) }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+            }
+        }
+    }
+}
+
+enum Clipboard {
+    static func copy(_ string: String) {
+        #if os(macOS)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(string, forType: .string)
+        #else
+        UIPasteboard.general.string = string
+        #endif
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func numericKeyboard() -> some View {
+        #if os(iOS)
+        keyboardType(.numberPad)
+        #else
+        self
+        #endif
     }
 }

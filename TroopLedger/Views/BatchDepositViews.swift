@@ -155,6 +155,9 @@ struct BatchDepositBuilderView: View {
                         Text("Choose a bank account").tag(nil as UUID?)
                         ForEach(destinations) { Text($0.name).tag($0.id as UUID?) }
                     }
+                    if let destination = destinations.first(where: { $0.id == destinationAccountID }) {
+                        BankDepositNumbersRows(account: destination)
+                    }
                     DatePicker("Deposit date", selection: $depositDate, in: ...Date(), displayedComponents: .date)
                     TextField("Deposit reference", text: $reference)
                     TextField("Notes", text: $notes, axis: .vertical)
@@ -313,6 +316,9 @@ private struct BatchDepositDetailView: View {
         return List {
             Section("Bank Deposit") {
                 LabeledContent("Destination", value: accountName(batch.destinationAccountID))
+                if let destination = accounts.first(where: { $0.id == batch.destinationAccountID }) {
+                    BankDepositNumbersRows(account: destination)
+                }
                 LabeledContent("Date", value: batch.depositDate.formatted(date: .long, time: .omitted))
                 LabeledContent("Total", value: Money.currency(cents: batch.totalCents))
                 LabeledContent("Reference", value: batch.reference.isEmpty ? "Not recorded" : batch.reference)
