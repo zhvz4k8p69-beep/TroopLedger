@@ -425,7 +425,7 @@ enum LinkedTransactionPolicy {
             || transaction.direction != newDirection
             || transaction.amountCents != newAmountCents
         guard moneyChanged else { return }
-        if reimbursements.contains(where: { $0.linkedTransactionID == transaction.id }) {
+        if reimbursements.contains(where: { $0.isPaid(by: transaction.id) }) {
             throw LinkedTransactionValidationError.linkedToReimbursement
         }
         if memberEntries.contains(where: { $0.accountTransactionID == transaction.id }) {

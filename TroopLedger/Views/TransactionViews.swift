@@ -474,7 +474,7 @@ struct TransactionListView: View {
     private func protectionDescription(_ transaction: LedgerTransaction) -> String {
         if PeriodLocking.isLocked(transaction, reconciliations: reconciliations) { return "Locked by reconciliation" }
         if transaction.isTransfer || depositAllocations.contains(where: { $0.sourceTransactionID == transaction.id }) { return "Part of a deposit batch or transfer" }
-        if reimbursements.contains(where: { $0.linkedTransactionID == transaction.id }) { return "Pays a reimbursement request" }
+        if reimbursements.contains(where: { $0.isPaid(by: transaction.id) }) { return "Pays a reimbursement request" }
         if memberEntries.contains(where: { $0.accountTransactionID == transaction.id }) { return "Bank receipt for a member payment" }
         if transactions.contains(where: { $0.adjustsTransactionID == transaction.id }) { return "Corrected by an adjustment" }
         return "Editable"
@@ -486,7 +486,7 @@ struct TransactionListView: View {
         var referenced = Set(transactions.compactMap(\.adjustsTransactionID))
         referenced.formUnion(depositAllocations.compactMap(\.sourceTransactionID))
         referenced.formUnion(depositBatches.flatMap { [$0.holdingTransactionID, $0.bankTransactionID].compactMap { $0 } })
-        referenced.formUnion(reimbursements.compactMap(\.linkedTransactionID))
+        referenced.formUnion(reimbursements.flatMap(\.linkedTransactionIDs))
         referenced.formUnion(memberEntries.compactMap(\.accountTransactionID))
         return TransactionProtectionIndex(referenced: referenced, lockDates: PeriodLocking.lockDates(reconciliations: reconciliations))
     }
@@ -758,7 +758,7 @@ private struct TransactionEditorView: View {
     /// True when another money record (a paid reimbursement or a member payment) points at this entry.
     private var isLinkedMoneyRecord: Bool {
         guard let transaction else { return false }
-        return reimbursements.contains { $0.linkedTransactionID == transaction.id }
+        return reimbursements.contains { $0.isPaid(by: transaction.id) }
             || memberEntries.contains { $0.accountTransactionID == transaction.id }
     }
 

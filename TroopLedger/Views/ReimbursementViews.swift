@@ -277,7 +277,6 @@ struct ReimbursementDetailView: View {
     @Query(sort: \EventRecord.startDate, order: .reverse) private var events: [EventRecord]
     // Filtered in the store. This screen used to load every receipt attachment in the database (each carrying
     // its image or PDF bytes) and the entire register to show one request and its one payment.
-    @Query private var linkedTransactions: [LedgerTransaction]
     @Query private var attachments: [ReimbursementAttachment]
     @Query(sort: \DisbursementControlSettings.modifiedAt, order: .reverse) private var controlSettings: [DisbursementControlSettings]
     let request: ReimbursementRequest
@@ -299,11 +298,6 @@ struct ReimbursementDetailView: View {
         self.request = request
         let requestID: UUID? = request.id
         _attachments = Query(filter: #Predicate<ReimbursementAttachment> { $0.requestID == requestID }, sort: \ReimbursementAttachment.createdAt)
-        if let linkedID = request.linkedTransactionID {
-            _linkedTransactions = Query(filter: #Predicate<LedgerTransaction> { $0.id == linkedID })
-        } else {
-            _linkedTransactions = Query(filter: #Predicate<LedgerTransaction> { _ in false })
-        }
     }
 
     private var canReopen: Bool {
@@ -318,14 +312,14 @@ struct ReimbursementDetailView: View {
         request.eventID.flatMap { id in events.first { $0.id == id }?.name }
     }
 
-    private var linkedTransaction: LedgerTransaction? {
-        if let transaction = linkedTransactions.first { return transaction }
-        // The query's predicate is fixed when this screen is created; a payment recorded from the sheet on this
-        // same screen links a transaction after that, so fetch the one record directly until the view is rebuilt.
-        guard let linkedID = request.linkedTransactionID else { return nil }
-        var descriptor = FetchDescriptor<LedgerTransaction>(predicate: #Predicate { $0.id == linkedID })
-        descriptor.fetchLimit = 1
-        return try? modelContext.fetch(descriptor).first
+    /// The expenses that pay this request. Fetched directly rather than through a fixed @Query: a payment
+    /// recorded from the sheet on this same screen links its transactions after the screen was created.
+    private var linkedPaymentTransactions: [LedgerTransaction] {
+        request.linkedTransactionIDs.compactMap { linkedID in
+            var descriptor = FetchDescriptor<LedgerTransaction>(predicate: #Predicate { $0.id == linkedID })
+            descriptor.fetchLimit = 1
+            return try? modelContext.fetch(descriptor).first
+        }
     }
 
     private var controlPolicy: DisbursementControlPolicy {
@@ -440,12 +434,23 @@ struct ReimbursementDetailView: View {
                 }
             }
 
-            if request.status == .paid, let transaction = linkedTransaction {
+            let payments = request.status == .paid ? linkedPaymentTransactions : []
+            if let first = payments.first {
                 Section("Payment") {
-                    LabeledContent("Date", value: (request.paymentDate ?? transaction.date).formatted(date: .long, time: .omitted))
+                    LabeledContent("Date", value: (request.paymentDate ?? first.date).formatted(date: .long, time: .omitted))
                     LabeledContent("Reference", value: request.paymentReference.isEmpty ? "Not recorded" : request.paymentReference)
-                    LabeledContent("Ledger transaction", value: transaction.id.uuidString.lowercased())
-                    LabeledContent("Account entry", value: "\(transaction.payee) • \(Money.currency(cents: transaction.amountCents))")
+                    if payments.count == 1 {
+                        LabeledContent("Ledger transaction", value: first.id.uuidString.lowercased())
+                        LabeledContent("Account entry", value: "\(first.payee) • \(Money.currency(cents: first.amountCents))")
+                    } else {
+                        ForEach(payments) { transaction in
+                            LabeledContent(
+                                "\(transaction.date.formatted(date: .abbreviated, time: .omitted)) • \(transaction.payee)",
+                                value: Money.currency(cents: transaction.amountCents)
+                            )
+                        }
+                        LabeledContent("Total", value: Money.currency(cents: payments.reduce(Int64(0)) { $0 + $1.amountCents }))
+                    }
                 }
             }
         }
@@ -666,18 +671,25 @@ private struct ReimbursementPaymentView: View {
     @State private var accountID: UUID?
     @State private var paymentDate = Date()
     @State private var reference = ""
-    @State private var transactionID: UUID?
+    @State private var selectedTransactionIDs: Set<UUID> = []
     @State private var errorMessage: String?
 
-    private var matchingTransactions: [LedgerTransaction] {
-        let linked = Set(requests.compactMap(\.linkedTransactionID))
+    /// Unlinked expenses that could pay part or all of this request: one exact-amount entry, or several smaller
+    /// ones (a check plus an offsetting entry, say) that add up to it.
+    private var candidateTransactions: [LedgerTransaction] {
+        let linked = Set(requests.filter { $0.id != request.id }.flatMap(\.linkedTransactionIDs))
         return transactions.filter {
             $0.direction == .expense
                 && !$0.isTransfer
-                && $0.amountCents == request.amountCents
+                && $0.amountCents > 0
+                && $0.amountCents <= request.amountCents
                 && ($0.personID == nil || $0.personID == request.requesterPersonID)
-                && (!linked.contains($0.id) || $0.id == request.linkedTransactionID)
+                && !linked.contains($0.id)
         }
+    }
+
+    private var selectedTotalCents: Int64 {
+        candidateTransactions.filter { selectedTransactionIDs.contains($0.id) }.reduce(Int64(0)) { $0 + $1.amountCents }
     }
 
     var body: some View {
@@ -702,17 +714,30 @@ private struct ReimbursementPaymentView: View {
                         LabeledContent("Category", value: request.category)
                     }
                 } else {
-                    Section("Existing Ledger Expense") {
-                        Picker("Transaction", selection: $transactionID) {
-                            Text("Choose a matching expense").tag(nil as UUID?)
-                            ForEach(matchingTransactions) { transaction in
-                                Text("\(transaction.date.formatted(date: .abbreviated, time: .omitted)) • \(transaction.payee) • \(Money.currency(cents: transaction.amountCents))")
-                                    .tag(transaction.id as UUID?)
+                    Section("Existing Ledger Expenses") {
+                        if candidateTransactions.isEmpty {
+                            Text("No unlinked expense for this requester is at or below the reimbursement amount.")
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(candidateTransactions) { transaction in
+                                Toggle(isOn: Binding(
+                                    get: { selectedTransactionIDs.contains(transaction.id) },
+                                    set: { isOn in
+                                        if isOn { selectedTransactionIDs.insert(transaction.id) } else { selectedTransactionIDs.remove(transaction.id) }
+                                    }
+                                )) {
+                                    Text("\(transaction.date.formatted(date: .abbreviated, time: .omitted)) • \(transaction.payee) • \(Money.currency(cents: transaction.amountCents))")
+                                }
                             }
                         }
-                        if matchingTransactions.isEmpty {
-                            Text("No unlinked expense has the exact reimbursement amount.")
-                                .foregroundStyle(.secondary)
+                    }
+                    Section("Selected Total") {
+                        LabeledContent("Selected", value: Money.currency(cents: selectedTotalCents))
+                        LabeledContent("Reimbursement", value: Money.currency(cents: request.amountCents))
+                        let remaining = request.amountCents - selectedTotalCents
+                        if remaining != 0 {
+                            LabeledContent(remaining > 0 ? "Still to cover" : "Over by", value: Money.currency(cents: abs(remaining)))
+                                .foregroundStyle(.orange)
                         }
                     }
                 }
@@ -727,7 +752,7 @@ private struct ReimbursementPaymentView: View {
                     }
                 }
                 Section {
-                    Text("A reimbursement can link to only one expense, and an expense can pay only one reimbursement. Creating a new expense is blocked in reconciled periods.")
+                    Text("Link one expense, or several that together equal the reimbursement exactly, such as a check plus an offsetting entry for money the requester kept. An expense can pay only one reimbursement. Creating a new expense is blocked in reconciled periods.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -759,7 +784,8 @@ private struct ReimbursementPaymentView: View {
                     in: modelContext
                 )
             } else {
-                try ReimbursementService.linkExistingPayment(for: request, transactionID: transactionID, in: modelContext)
+                let ordered = candidateTransactions.filter { selectedTransactionIDs.contains($0.id) }.map(\.id)
+                try ReimbursementService.linkExistingPayments(for: request, transactionIDs: ordered, in: modelContext)
             }
             dismiss()
         } catch { errorMessage = error.localizedDescription }

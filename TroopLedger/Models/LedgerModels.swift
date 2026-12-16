@@ -667,6 +667,10 @@ final class ReimbursementRequest {
     var paymentDate: Date?
     var paymentReference: String = ""
     var linkedTransactionID: UUID?
+    /// Further ledger expenses that pay this request together with `linkedTransactionID`, as comma-separated
+    /// UUID strings. A plain string with a default keeps the CloudKit schema change additive; the first payment
+    /// stays in `linkedTransactionID` so records written before multi-payment linking read the same.
+    var additionalLinkedTransactionIDsRaw: String = ""
     var notes: String = ""
     var createdAt: Date = Date()
     var modifiedAt: Date = Date()
@@ -690,6 +694,30 @@ final class ReimbursementRequest {
     var status: ReimbursementStatus {
         get { ReimbursementStatus(rawValue: statusRaw) ?? .submitted }
         set { statusRaw = newValue.rawValue }
+    }
+}
+
+extension ReimbursementRequest {
+    /// Every ledger expense that pays this request, first payment first. Setting it writes the first ID to
+    /// `linkedTransactionID` and the rest to `additionalLinkedTransactionIDsRaw`.
+    var linkedTransactionIDs: [UUID] {
+        get {
+            let additional = additionalLinkedTransactionIDsRaw
+                .split(separator: ",")
+                .compactMap { UUID(uuidString: $0.trimmingCharacters(in: .whitespaces)) }
+            return (linkedTransactionID.map { [$0] } ?? []) + additional
+        }
+        set {
+            var unique: [UUID] = []
+            for id in newValue where !unique.contains(id) { unique.append(id) }
+            linkedTransactionID = unique.first
+            additionalLinkedTransactionIDsRaw = unique.dropFirst().map(\.uuidString).joined(separator: ",")
+        }
+    }
+
+    /// True when the given ledger entry is one of this request's payments.
+    func isPaid(by transactionID: UUID) -> Bool {
+        linkedTransactionIDs.contains(transactionID)
     }
 }
 

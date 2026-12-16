@@ -170,6 +170,7 @@ enum ReimbursementError: LocalizedError, Equatable {
     case reopenReasonRequired
     case receiptJustificationRequired
     case purchaseDateInFuture
+    case paymentTotalMismatch(linkedCents: Int64, requestCents: Int64)
 
     var errorDescription: String? {
         switch self {
@@ -188,7 +189,7 @@ enum ReimbursementError: LocalizedError, Equatable {
         case .attachmentRequestMismatch: "The selected receipt does not belong to this reimbursement request."
         case .accountRequired: "Choose the account used to pay this reimbursement."
         case .transactionNotFound: "The selected ledger transaction no longer exists."
-        case .transactionMismatch: "The linked ledger entry must be an expense for the exact reimbursement amount."
+        case .transactionMismatch: "Each linked ledger entry must be an expense, and together they must equal the exact reimbursement amount."
         case .transferTransaction: "Account-transfer entries cannot be used as reimbursement payments."
         case .transactionAlreadyLinked: "That ledger transaction is already linked to another reimbursement request."
         case .paymentDateLocked(let date): "The selected account is locked through \(date.formatted(date: .long, time: .omitted)). Choose a later payment date."
@@ -199,6 +200,7 @@ enum ReimbursementError: LocalizedError, Equatable {
         case .reopenReasonRequired: "Explain why this decision is being reopened."
         case .receiptJustificationRequired: "No receipt is attached. Approve only after recording in the review notes why the request is acceptable without one."
         case .purchaseDateInFuture: "The purchase date cannot be in the future."
+        case .paymentTotalMismatch(let linked, let requested): "The selected expenses total \(Money.currency(cents: linked)), but the reimbursement is \(Money.currency(cents: requested)). Choose expenses that add up to the exact reimbursement amount."
         }
     }
 }
@@ -495,7 +497,7 @@ enum ReimbursementService {
             ]),
             in: modelContext
         )
-        try finishPayment(request, transaction: transaction, paymentDate: paymentDate, reference: reference, in: modelContext)
+        try finishPayment(request, transactions: [transaction], paymentDate: paymentDate, reference: reference, in: modelContext)
         return transaction
     }
 
@@ -504,33 +506,61 @@ enum ReimbursementService {
         transactionID: UUID?,
         in modelContext: ModelContext
     ) throws {
+        try linkExistingPayments(for: request, transactionIDs: transactionID.map { [$0] } ?? [], in: modelContext)
+    }
+
+    /// Records a request as paid by one or more existing ledger expenses, such as a check for part of the
+    /// amount plus an offsetting entry for money the requester kept. Every entry must be a non-transfer expense
+    /// that belongs to the requester (or to no one) and pays no other request, and together they must equal the
+    /// request amount exactly. Partial payment is not supported: the request is either fully paid or not paid.
+    static func linkExistingPayments(
+        for request: ReimbursementRequest,
+        transactionIDs: [UUID],
+        in modelContext: ModelContext
+    ) throws {
         guard request.status == .approved else { throw ReimbursementError.requestNotApproved }
         guard request.linkedTransactionID == nil else { throw ReimbursementError.transactionAlreadyLinked }
-        guard let transactionID else { throw ReimbursementError.transactionNotFound }
-        var oneTransaction = FetchDescriptor<LedgerTransaction>(predicate: #Predicate { $0.id == transactionID })
-        oneTransaction.fetchLimit = 1
-        guard let transaction = try modelContext.fetch(oneTransaction).first else {
-            throw ReimbursementError.transactionNotFound
+        var uniqueIDs: [UUID] = []
+        for id in transactionIDs where !uniqueIDs.contains(id) { uniqueIDs.append(id) }
+        guard !uniqueIDs.isEmpty else { throw ReimbursementError.transactionNotFound }
+
+        var transactions: [LedgerTransaction] = []
+        for transactionID in uniqueIDs {
+            var oneTransaction = FetchDescriptor<LedgerTransaction>(predicate: #Predicate { $0.id == transactionID })
+            oneTransaction.fetchLimit = 1
+            guard let transaction = try modelContext.fetch(oneTransaction).first else {
+                throw ReimbursementError.transactionNotFound
+            }
+            guard transaction.direction == .expense else { throw ReimbursementError.transactionMismatch }
+            guard !transaction.isTransfer else { throw ReimbursementError.transferTransaction }
+            if let personID = transaction.personID, personID != request.requesterPersonID {
+                throw ReimbursementError.transactionBelongsToAnotherPerson
+            }
+            transactions.append(transaction)
         }
-        guard transaction.direction == .expense, transaction.amountCents == request.amountCents else {
-            throw ReimbursementError.transactionMismatch
+
+        let total = transactions.reduce(Int64(0)) { $0 + $1.amountCents }
+        guard total == request.amountCents else {
+            // A single entry keeps the long-standing error; a combination names the shortfall or overage.
+            if transactions.count == 1 { throw ReimbursementError.transactionMismatch }
+            throw ReimbursementError.paymentTotalMismatch(linkedCents: total, requestCents: request.amountCents)
         }
-        guard !transaction.isTransfer else { throw ReimbursementError.transferTransaction }
-        if let personID = transaction.personID, personID != request.requesterPersonID {
-            throw ReimbursementError.transactionBelongsToAnotherPerson
-        }
-        // A predicate instead of loading every request just to compare one identifier.
-        let linkedID: UUID? = transaction.id
+
+        // The additional links live in a string field, so a predicate cannot find them; reimbursement
+        // requests are few, and this runs only when a payment is recorded.
         let requestID = request.id
-        let otherLinks = FetchDescriptor<ReimbursementRequest>(predicate: #Predicate { $0.linkedTransactionID == linkedID && $0.id != requestID })
-        guard try modelContext.fetchCount(otherLinks) == 0 else {
+        let otherRequests = try modelContext.fetch(FetchDescriptor<ReimbursementRequest>(predicate: #Predicate { $0.id != requestID }))
+        for transaction in transactions where otherRequests.contains(where: { $0.isPaid(by: transaction.id) }) {
             throw ReimbursementError.transactionAlreadyLinked
         }
+
+        let ordered = transactions.sorted { ($0.date, $0.createdAt) < ($1.date, $1.createdAt) }
+        let references = ordered.map(\.checkNumber).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         try finishPayment(
             request,
-            transaction: transaction,
-            paymentDate: transaction.date,
-            reference: transaction.checkNumber,
+            transactions: ordered,
+            paymentDate: ordered.last?.date ?? Date(),
+            reference: references.joined(separator: ", "),
             in: modelContext
         )
     }
@@ -577,7 +607,7 @@ enum ReimbursementService {
 
     private static func finishPayment(
         _ request: ReimbursementRequest,
-        transaction: LedgerTransaction,
+        transactions: [LedgerTransaction],
         paymentDate: Date,
         reference: String,
         in modelContext: ModelContext
@@ -585,18 +615,25 @@ enum ReimbursementService {
         request.status = .paid
         request.paymentDate = paymentDate
         request.paymentReference = reference.trimmingCharacters(in: .whitespacesAndNewlines)
-        request.linkedTransactionID = transaction.id
+        request.linkedTransactionIDs = transactions.map(\.id)
         request.modifiedAt = Date()
+        var details: [(String, String?)] = []
+        if transactions.count == 1, let transaction = transactions.first {
+            details.append(("Transaction ID", transaction.id.uuidString))
+        } else {
+            for (index, transaction) in transactions.enumerated() {
+                details.append(("Transaction \(index + 1) ID", transaction.id.uuidString))
+                details.append(("Transaction \(index + 1) amount", Money.currency(cents: transaction.amountCents)))
+            }
+        }
+        details.append(("Payment date", paymentDate.formatted(date: .numeric, time: .omitted)))
+        details.append(("Reference", request.paymentReference))
         AuditLogger.record(
             .edit,
             recordType: "Reimbursement Request",
             recordID: request.id,
             summary: "Recorded reimbursement as paid",
-            details: AuditLogger.details([
-                ("Transaction ID", transaction.id.uuidString),
-                ("Payment date", paymentDate.formatted(date: .numeric, time: .omitted)),
-                ("Reference", request.paymentReference),
-            ]),
+            details: AuditLogger.details(details),
             in: modelContext
         )
         try modelContext.save()

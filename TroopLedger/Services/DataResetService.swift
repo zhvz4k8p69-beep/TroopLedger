@@ -215,7 +215,7 @@ enum DataIntegrityService {
             }
         }
         for request in requests {
-            if let linked = request.linkedTransactionID, !transactionIDs.contains(linked) {
+            if request.linkedTransactionIDs.contains(where: { !transactionIDs.contains($0) }) {
                 issues.append(.init(severity: .problem, area: "Reimbursements", message: "\(request.purpose) (\(Money.currency(cents: request.amountCents))) points to a payment transaction that no longer exists."))
             }
             if request.status == .paid, request.linkedTransactionID == nil {
@@ -372,7 +372,7 @@ enum RecordDeletionPolicy {
             && !depositBatches.contains {
                 $0.holdingTransactionID == transactionID || $0.bankTransactionID == transactionID
             }
-            && !reimbursements.contains { $0.linkedTransactionID == transactionID }
+            && !reimbursements.contains { $0.isPaid(by: transactionID) }
             && !memberEntries.contains { $0.accountTransactionID == transactionID }
     }
 }

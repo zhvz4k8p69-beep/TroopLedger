@@ -40,6 +40,8 @@ struct ReimbursementApprovalReportRow: Identifiable, Equatable {
     let signerTwoName: String
     let receiptCount: Int
     let linkedTransactionID: UUID?
+    /// Every expense that pays the request; `linkedTransactionID` is its first entry.
+    let linkedTransactionIDs: [UUID]
     let auditEntryCount: Int
     let latestAuditAt: Date?
     let issues: [ReimbursementApprovalIssue]
@@ -146,9 +148,13 @@ enum ReimbursementApprovalReportService {
                 }
             } else if request.status == .paid && request.linkedTransactionID == nil {
                 issues.append(.init(kind: .transaction, message: "Paid request has no linked payment transaction."))
-            } else if let transactionID = request.linkedTransactionID {
-                guard let transaction = transactionsByID[transactionID] else {
-                    issues.append(.init(kind: .transaction, message: "The linked payment transaction cannot be found."))
+            } else if request.linkedTransactionID != nil {
+                let linkedIDs = request.linkedTransactionIDs
+                let linked = linkedIDs.compactMap { transactionsByID[$0] }
+                guard linked.count == linkedIDs.count else {
+                    issues.append(.init(kind: .transaction, message: linkedIDs.count == 1
+                        ? "The linked payment transaction cannot be found."
+                        : "One or more linked payment transactions cannot be found."))
                     return makeRow(
                         request: request,
                         requesterName: requesterName(for: request, peopleByID: peopleByID),
@@ -158,16 +164,19 @@ enum ReimbursementApprovalReportService {
                         issues: issues
                     )
                 }
-                if transaction.direction != .expense || transaction.amountCents != request.amountCents {
-                    issues.append(.init(kind: .transaction, message: "The linked transaction is not an expense for the exact reimbursement amount."))
+                let total = linked.reduce(Int64(0)) { $0 + $1.amountCents }
+                if linked.contains(where: { $0.direction != .expense }) || total != request.amountCents {
+                    issues.append(.init(kind: .transaction, message: linked.count == 1
+                        ? "The linked transaction is not an expense for the exact reimbursement amount."
+                        : "The linked transactions are not all expenses totaling the exact reimbursement amount."))
                 }
                 if request.status == .submitted || request.status == .declined {
                     issues.append(.init(kind: .transaction, message: "A non-payable request has a linked payment transaction."))
                 }
-                if let personID = transaction.personID, personID != request.requesterPersonID {
+                if linked.contains(where: { $0.personID != nil && $0.personID != request.requesterPersonID }) {
                     issues.append(.init(kind: .transaction, message: "The linked payment is attributed to a different person than the requester."))
                 }
-                if calendar.startOfDay(for: transaction.date) < calendar.startOfDay(for: request.purchaseDate) {
+                if linked.contains(where: { calendar.startOfDay(for: $0.date) < calendar.startOfDay(for: request.purchaseDate) }) {
                     issues.append(.init(kind: .transaction, message: "The linked payment is dated before the purchase it reimburses."))
                 }
             }
@@ -200,7 +209,7 @@ enum ReimbursementApprovalReportService {
                 row.requestID.uuidString.lowercased(), row.requesterName, row.purpose, row.status.rawValue,
                 String(row.amountCents), dateString(row.submittedAt), row.reviewedAt.map(dateString) ?? "",
                 row.reviewerName, row.approverName, row.signerOneName, row.signerTwoName, String(row.receiptCount),
-                row.linkedTransactionID?.uuidString.lowercased() ?? "",
+                row.linkedTransactionIDs.map { $0.uuidString.lowercased() }.joined(separator: " | "),
                 row.issues.map(\.kind.rawValue).joined(separator: " | "),
                 row.issues.map(\.message).joined(separator: " | "),
                 String(row.auditEntryCount), row.latestAuditAt.map(dateString) ?? "", String(report.dualControlEnabled),
@@ -248,6 +257,7 @@ enum ReimbursementApprovalReportService {
             signerTwoName: request.signerTwoNameSnapshot,
             receiptCount: receiptCount,
             linkedTransactionID: request.linkedTransactionID,
+            linkedTransactionIDs: request.linkedTransactionIDs,
             auditEntryCount: relatedAudit.count,
             latestAuditAt: relatedAudit.map(\.timestamp).max(),
             issues: issues
