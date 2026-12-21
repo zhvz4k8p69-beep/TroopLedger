@@ -19,23 +19,49 @@ Sparkle's tools live in the build directory at `SourcePackages/artifacts/sparkle
 ## Shipping a release
 
 1. Bump `CURRENT_PROJECT_VERSION` in **both** `project.yml` and `TroopLedger.xcodeproj/project.pbxproj` (the checked-in pbxproj is authoritative; XcodeGen regeneration is safe but not automatic). Sparkle compares build numbers, not marketing versions. Commit.
-2. Build, sign, notarize, and staple a universal (arm64 + x86_64) Developer ID app:
+2. Check the CloudKit schema. If any `@Model` type or property changed since the last release, the change must be in the **Production** schema before the build ships. Production never adds record types or fields on its own, and a release build that exports a missing one stops syncing without any warning (this happened in September 2026). See [CloudKit schema check](#cloudkit-schema-check).
+3. Build, sign, notarize, and staple a universal (arm64 + x86_64) Developer ID app:
 
    ```sh
    ./Scripts/release-mac.sh            # add --install to also replace /Applications/TroopLedger.app
    ```
 
    The script refuses a build without Hardened Runtime, the sandbox/CloudKit/Sparkle entitlements, both architectures, the permanent feed URL, a 32-byte public key, or with the starting-workbook snapshot inside the bundle. It uses the `TroopLedger` notarytool Keychain profile, falling back to `BettWatch` (same team).
-3. Package, sign the appcast entry, and publish:
+4. Package, sign the appcast entry, and publish:
 
    ```sh
    ./Scripts/prepare-sparkle-update.sh --publish
    ```
 
    Without `--publish` it only prepares `dist/sparkle/<tag>/` for review. With it, the script creates the versioned release in `mac-updates`, waits until the zip downloads anonymously, and only then replaces `TroopLedger-appcast.xml` in the `updates` release — the moment installed copies start seeing the update. The new feed is merged with the live one so earlier releases stay listed.
-4. Test from an older **signed, installed, Sparkle-enabled** copy: check for updates, verify the version, install, relaunch, and verify the troop records. An unsigned unit-test build does not prove installer or production feed behavior.
+5. Test from an older **signed, installed, Sparkle-enabled** copy: check for updates, verify the version, install, relaunch, and verify the troop records. An unsigned unit-test build does not prove installer or production feed behavior.
 
 Existing copies without Sparkle require one manual upgrade to the first Sparkle-enabled release (1.1 build 26).
+
+## CloudKit schema check
+
+1. Define the current model in the Development schema. Build a signed Debug copy and run it with the initializer flag; it uses a throwaway store and quits before opening the real ledger:
+
+   ```sh
+   xcodebuild -project TroopLedger.xcodeproj -scheme TroopLedger-macOS -configuration Debug \
+     -destination 'platform=macOS' -derivedDataPath /tmp/tl-schema -allowProvisioningUpdates build
+   TROOPLEDGER_INIT_CLOUDKIT_SCHEMA=1 /tmp/tl-schema/Build/Products/Debug/TroopLedger.app/Contents/MacOS/TroopLedger
+   ```
+
+   Look for `CloudKit Development schema initialized`. A `disk I/O error` logged after it is only the throwaway store being deleted.
+2. Compare the two environments:
+
+   ```sh
+   for e in development production; do
+     xcrun cktool export-schema --team-id YYNDN9V2A4 \
+       --container-id iCloud.com.bettnet.TroopLedger --environment $e > /tmp/tl-$e.ckdb
+   done
+   diff -b /tmp/tl-production.ckdb /tmp/tl-development.ckdb && echo "schemas match"
+   ```
+
+   If `cktool` has no saved token, run `xcrun cktool save-token --type management` first. If the schemas match, go on to the build.
+3. If they differ, open the [CloudKit Console](https://icloud.developer.apple.com/), choose `iCloud.com.bettnet.TroopLedger`, then **Deploy Schema Changes…**. Check that the list holds only the changes you expect before deploying: **fields and record types can't be removed from Production afterwards**.
+4. Repeat the comparison. Don't publish until it prints `schemas match`.
 
 ## Sandbox and development
 
